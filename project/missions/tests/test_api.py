@@ -38,6 +38,109 @@ class ApiDocsTests(ApiTestBase):
         self.assertEqual(self.client.get("/api/docs/").status_code, 200)
 
 
+class AdvancedSpatialTests(ApiTestBase):
+    """Q6 clustering, Q7 spatial algebra and Q8 geofence, checked against numbers computed another way."""
+
+    def _hazard_cell_centre(self):
+        cell = self.scenario.features.filter(kind="hazard").first()
+        return cell.geom.centroid
+
+    def test_hazard_clusters_cover_every_hazard_cell_once(self):
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/hazard-clusters/")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["type"], "FeatureCollection")
+        total_cells = sum(f["properties"]["cells"] for f in body["features"])
+        self.assertEqual(total_cells, self.scenario.features.filter(kind="hazard").count())
+        areas = [f["properties"]["area_m2"] for f in body["features"]]
+        self.assertEqual(areas, sorted(areas, reverse=True))  # largest zone first
+        # one 25 m cell is 625 m2, so a zone of n cells is about n * 625 m2
+        first = body["features"][0]["properties"]
+        self.assertAlmostEqual(first["area_m2"], first["cells"] * 625, delta=first["cells"] * 625 * 0.02)
+
+    def test_larger_gap_never_creates_more_clusters(self):
+        tight = len(spatial.hazard_clusters(self.scenario.id, 0.1)["features"])
+        loose = len(spatial.hazard_clusters(self.scenario.id, 5)["features"])
+        self.assertGreaterEqual(tight, loose)
+        self.assertGreaterEqual(loose, 1)
+
+    def test_hazard_clusters_validates_gap(self):
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/hazard-clusters/?gap_cells=50")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["error"]["status"], 400)
+
+    def test_safe_coverage_areas_add_up(self):
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/safe-coverage/")
+        self.assertEqual(r.status_code, 200)
+        p = r.json()["properties"]
+        self.assertGreater(p["coverage_area_m2"], 0)
+        self.assertAlmostEqual(p["safe_area_m2"] + p["blocked_area_m2"], p["coverage_area_m2"], delta=p["coverage_area_m2"] * 0.01)
+        self.assertTrue(0 <= p["safe_pct"] <= 100)
+        self.assertIn(r.json()["geometry"]["type"], {"Polygon", "MultiPolygon"})
+
+    def test_location_check_at_base_is_safe_and_in_range(self):
+        base = self.scenario.base
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/location-check/?lng={base.x}&lat={base.y}")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["inside_grid"])
+        self.assertTrue(body["in_comm_range"])
+        self.assertEqual(body["distance_to_base_m"], 0)
+        self.assertEqual(body["route_progress_pct"], 0)  # the route starts at the base
+        # Not in a hazard, so it is "caution" if a hazard is within one cell (25 m), otherwise "safe".
+        self.assertFalse(body["in_hazard"])
+        self.assertEqual(body["status"], "caution" if body["nearest_hazard_m"] <= self.scenario.cell_size_m else "safe")
+
+    def test_location_check_inside_a_hazard_is_danger(self):
+        c = self._hazard_cell_centre()
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/location-check/?lng={c.x}&lat={c.y}")
+        self.assertTrue(r.json()["in_hazard"])
+        self.assertEqual(r.json()["nearest_hazard_m"], 0)
+        self.assertEqual(r.json()["status"], "danger")
+
+    def test_location_check_far_away_is_outside_and_gives_a_compass_direction(self):
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/location-check/?lng={BASE_LNG + 1}&lat={BASE_LAT}")
+        body = r.json()
+        self.assertFalse(body["inside_grid"])
+        self.assertEqual(body["status"], "outside")
+        self.assertEqual(body["nearest_hazard_direction"], "W")  # we are 1 degree east of the grid
+
+    def test_location_check_rejects_bad_coordinates(self):
+        base = f"/api/scenarios/{self.scenario.id}/location-check/"
+        self.assertEqual(self.client.get(base).status_code, 400)                      # missing
+        self.assertEqual(self.client.get(base + "?lng=abc&lat=1").status_code, 400)   # not a number
+        self.assertEqual(self.client.get(base + "?lng=0&lat=95").status_code, 400)    # out of range
+
+
+class PwaTests(ApiTestBase):
+    """Progressive Web App files: manifest, service worker (root scope) and the offline fallback page."""
+
+    def test_manifest_is_installable(self):
+        r = self.client.get("/manifest.webmanifest")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r["Content-Type"], "application/manifest+json")
+        manifest = r.json()
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["scope"], "/")
+        sizes = {icon["sizes"] for icon in manifest["icons"]}
+        self.assertTrue({"192x192", "512x512"} <= sizes)  # the two sizes browsers require
+        self.assertTrue(any(icon["purpose"] == "maskable" for icon in manifest["icons"]))
+
+    def test_service_worker_has_root_scope_and_is_not_cached(self):
+        r = self.client.get("/sw.js")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("javascript", r["Content-Type"])
+        self.assertEqual(r["Service-Worker-Allowed"], "/")
+        self.assertEqual(r["Cache-Control"], "no-cache")
+        self.assertIn(b"/offline/", r.content)
+
+    def test_offline_page_and_page_links(self):
+        self.assertEqual(self.client.get("/offline/").status_code, 200)
+        page = self.client.get("/")
+        self.assertContains(page, 'rel="manifest"')
+        self.assertContains(page, "js/pwa.js")
+
+
 class ScenarioApiTests(ApiTestBase):
     """Scenario endpoints: GeoJSON output, create/update/delete, permissions, validation and filters."""
 
@@ -51,8 +154,8 @@ class ScenarioApiTests(ApiTestBase):
 
     def test_create_requires_authentication(self):
         r = self.client.post("/api/scenarios/", {"name": "x", "scenario_type": "flood", "lng": 0, "lat": 53}, format="json")
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["error"]["status"], 403)
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"]["status"], 401)
 
     def test_create_generates_geometry_and_baselines(self):
         self.login(self.owner)
@@ -74,8 +177,8 @@ class ScenarioApiTests(ApiTestBase):
         payload = {"name": "A", "scenario_type": "industrial", "seed": 9, "lng": -6.2, "lat": 53.3, "run_baselines": False}
         a = self.client.post("/api/scenarios/", payload, format="json").json()
         b = self.client.post("/api/scenarios/", {**payload, "name": "B"}, format="json").json()
-        self.assertEqual((a["properties"]["base_x"], a["properties"]["target_x"], a["properties"]["hazard_count"]),
-                         (b["properties"]["base_x"], b["properties"]["target_x"], b["properties"]["hazard_count"]))
+        self.assertEqual((a["properties"]["base_cell"], a["properties"]["target_cell"], a["properties"]["hazard_count"]),
+                         (b["properties"]["base_cell"], b["properties"]["target_cell"], b["properties"]["hazard_count"]))
 
     def test_validation_errors_use_envelope(self):
         self.login(self.owner)
@@ -122,7 +225,7 @@ class ScenarioApiTests(ApiTestBase):
 
     def test_patch_requires_owner(self):
         url = f"/api/scenarios/{self.scenario.id}/"
-        self.assertEqual(self.client.patch(url, {"name": "x"}, format="json").status_code, 403)  # anonymous
+        self.assertEqual(self.client.patch(url, {"name": "x"}, format="json").status_code, 401)  # anonymous
         self.login(self.other)
         self.assertEqual(self.client.patch(url, {"name": "x"}, format="json").status_code, 403)
 
@@ -151,7 +254,7 @@ class ScenarioApiTests(ApiTestBase):
 
     def test_simulate_requires_auth_and_replace_works(self):
         url = f"/api/scenarios/{self.scenario.id}/simulate/"
-        self.assertEqual(self.client.post(url, {}, format="json").status_code, 403)
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, 401)
         self.login(self.owner)
         r = self.client.post(url, {"agents": ["astar"], "replace": True}, format="json")
         self.assertEqual(r.status_code, 201)
@@ -242,7 +345,7 @@ class SpatialQueryTests(ApiTestBase):
         self.assertEqual(self.client.get("/api/scenarios/nearby/?lng=1").status_code, 400)
 
     def test_sql_injection_is_inert(self):
-        r = self.client.get(f"/api/scenarios/{self.scenario.id}/nearest/?lng=1;DROP TABLE base_location;--&lat=2")
+        r = self.client.get(f"/api/scenarios/{self.scenario.id}/nearest/?lng=1;DROP TABLE rover_scenario;--&lat=2")
         self.assertEqual(r.status_code, 400)
         self.assertTrue(Scenario.objects.exists())
 
@@ -251,7 +354,7 @@ class SpatialQueryTests(ApiTestBase):
         with connection.cursor() as c:
             c.execute(
                 "SELECT indexname FROM pg_indexes "
-                "WHERE tablename IN ('base_location', 'rover_hazards', 'rover_route', 'missions_runstep')"
+                "WHERE tablename IN ('rover_scenario', 'rover_hazards', 'rover_route', 'rover_route_step')"
             )
             names = " ".join(r[0] for r in c.fetchall())
         for needle in ("scenario_extent", "scenario_base", "scenariofeature_geom", "run_trajectory",
@@ -274,3 +377,40 @@ class PageTests(ApiTestBase):
         self.assertContains(self.client.get(f"/scenarios/{self.scenario.id}/"), 'data-can-edit=""')
         self.client.force_login(self.owner)
         self.assertContains(self.client.get(f"/scenarios/{self.scenario.id}/"), 'data-can-edit="1"')
+
+
+class LargeAreaTests(ApiTestBase):
+    """The biggest map the form allows (40 x 40 cells of 200 m, about 8 km across) still works end to end."""
+
+    BIG = {"name": "Big map", "scenario_type": "flood", "seed": 5, "lng": -6.54, "lat": 53.15, "grid_size": 40,
+           "cell_size_m": 200, "initial_battery": 1000, "comm_radius_cells": 30, "max_steps": 2000}
+
+    def test_largest_map_is_created_with_a_route_and_a_fleet(self):
+        self.login(self.owner)
+        r = self.client.post("/api/scenarios/", self.BIG, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        scenario = Scenario.objects.get(pk=r.json()["id"])
+        west, south, east, north = scenario.extent.extent
+        self.assertAlmostEqual((north - south) * 111_320, 40 * 200 - 200, delta=400)   # about 7.8 km of centre-to-centre span
+        self.assertEqual(scenario.runs.get().outcome, "success")
+        self.assertEqual(scenario.stations.count(), 6)
+
+    def test_dispatch_works_across_the_largest_map(self):
+        self.login(self.owner)
+        sid = self.client.post("/api/scenarios/", self.BIG, format="json").json()["id"]
+        r = self.client.post(f"/api/scenarios/{sid}/incidents/", {"seed": 3}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertGreater(r.json()["properties"]["route_length_m"], 200)   # a real distance, not a few cells
+
+    def test_sizes_outside_the_limits_are_rejected(self):
+        self.login(self.owner)
+        for field, value in (("grid_size", 41), ("grid_size", 4), ("cell_size_m", 201), ("cell_size_m", 4)):
+            with self.subTest(field=field, value=value):
+                r = self.client.post("/api/scenarios/", {**self.BIG, field: value}, format="json")
+                self.assertEqual(r.status_code, 400)
+
+    def test_create_form_offers_grid_size_and_an_area_hint(self):
+        self.client.force_login(self.owner)
+        html = self.client.get("/").content.decode()
+        self.assertIn('name="grid_size"', html)
+        self.assertIn('id="area-hint"', html)

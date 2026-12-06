@@ -1,11 +1,16 @@
 """Serializers: validation on the way in, GeoJSON on the way out."""
+import json
+
 from django.db import transaction
 from rest_framework import serializers
 from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
-from missions.models import Run, Scenario
+from missions.models import Incident, RoverStation, Run, Scenario
 from missions.simulation import persistence
 from missions.simulation.agents import AGENTS
+from missions.simulation.osm import OverpassError
+
+from .exceptions import UpstreamUnavailable
 
 
 class ScenarioSerializer(GeoFeatureModelSerializer):
@@ -15,15 +20,17 @@ class ScenarioSerializer(GeoFeatureModelSerializer):
     obstacle_count = serializers.IntegerField(read_only=True, default=0)
     hazard_count = serializers.IntegerField(read_only=True, default=0)
     owner = serializers.StringRelatedField()
+    base_cell = serializers.ListField(child=serializers.IntegerField(), read_only=True)      # [x, y], worked out from the base point
+    target_cell = serializers.ListField(child=serializers.IntegerField(), read_only=True)
     scenario_type_label = serializers.CharField(source="get_scenario_type_display", read_only=True)
 
     class Meta:
         model = Scenario
         geo_field = "base"
         fields = (
-            "id", "name", "description", "scenario_type", "scenario_type_label", "seed",
+            "id", "name", "description", "scenario_type", "scenario_type_label", "hazard_source", "seed",
             "grid_size", "cell_size_m", "initial_battery", "comm_radius_cells", "max_steps",
-            "base_x", "base_y", "target_x", "target_y", "owner", "created_at",
+            "base_cell", "target_cell", "owner", "created_at",
             "run_count", "obstacle_count", "hazard_count",
         )
 
@@ -43,6 +50,10 @@ class ScenarioCreateSerializer(serializers.Serializer):
     comm_radius_cells = serializers.FloatField(min_value=1, max_value=60, default=8.0)
     max_steps = serializers.IntegerField(min_value=10, max_value=2000, default=250)
     run_baselines = serializers.BooleanField(default=True, write_only=True)
+    use_osm = serializers.BooleanField(
+        default=False, write_only=True,
+        help_text="Derive obstacles and hazards from real OpenStreetMap features (Overpass API) instead of the seeded generator.",
+    )
 
     def validate_name(self, value):
         """Field-level validation (runs automatically for the ``name`` field): reject blank names."""
@@ -67,6 +78,8 @@ class ScenarioCreateSerializer(serializers.Serializer):
                     persistence.simulate_builtin(scenario, user=user)
         except ValueError as exc:  # infeasible settings
             raise serializers.ValidationError({"non_field_errors": [str(exc)]})
+        except OverpassError as exc:  # OpenStreetMap unreachable: the user's input was fine, the upstream was not
+            raise UpstreamUnavailable(str(exc))
         return scenario
 
 
@@ -81,7 +94,7 @@ class ScenarioUpdateSerializer(serializers.ModelSerializer):
 class RunSerializer(GeoFeatureModelSerializer):
     """Read serializer: a GeoJSON Feature whose geometry is the trajectory LineString."""
 
-    agent_label = serializers.SerializerMethodField()
+    agent_label = serializers.CharField(source="get_agent_display", read_only=True)
 
     class Meta:
         model = Run
@@ -92,10 +105,6 @@ class RunSerializer(GeoFeatureModelSerializer):
             "created_at",
         )
 
-    def get_agent_label(self, obj) -> str:
-        """Display name: A* in capitals, others capitalised."""
-        return obj.agent.upper() if obj.agent == "astar" else obj.agent.capitalize()
-
 
 class SimulateSerializer(serializers.Serializer):
     """Options for POST /api/scenarios/{id}/simulate/: which agents to run and whether to replace old runs."""
@@ -105,3 +114,63 @@ class SimulateSerializer(serializers.Serializer):
     )
     episode_seed = serializers.IntegerField(min_value=0, max_value=2**31 - 1, required=False)
     replace = serializers.BooleanField(default=False)
+
+
+class RoverStationSerializer(GeoFeatureModelSerializer):
+    """Read serializer: a GeoJSON Feature (a Point) for one parked rover."""
+
+    specialty_label = serializers.CharField(source="get_specialty_display", read_only=True)
+    label = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = RoverStation
+        geo_field = "position"
+        fields = ("id", "code", "label", "specialty", "specialty_label", "cell_x", "cell_y")
+
+
+class IncidentSerializer(GeoFeatureModelSerializer):
+    """Read serializer: a GeoJSON Feature whose geometry is where the emergency is.
+
+    The dispatched route rides along as a second GeoJSON geometry in ``properties.route``, and the
+    chosen rover's position is in ``properties.station``, so a client can animate the dispatch without more requests.
+    """
+
+    incident_type_label = serializers.CharField(source="get_incident_type_display", read_only=True)
+    station = serializers.SerializerMethodField()
+    route = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Incident
+        geo_field = "location"
+        fields = (
+            "id", "scenario", "incident_type", "incident_type_label", "required_specialty", "seed",
+            "cell_x", "cell_y", "station", "used_fallback", "distance_m", "route", "route_length_m",
+            "battery_cost", "eta_s", "reason", "created_at",
+        )
+
+    def get_station(self, obj) -> dict | None:
+        """The rover that was sent (code, specialty, cell and position), or null if it has since been removed."""
+        s = obj.station
+        if s is None:
+            return None
+        return {"id": s.id, "code": s.code, "label": s.label, "specialty": s.specialty,
+                "specialty_label": s.get_specialty_display(), "lng": s.position.x, "lat": s.position.y}
+
+    def get_route(self, obj) -> dict:
+        """The A* route from the station to the incident as a GeoJSON LineString."""
+        return json.loads(obj.route.geojson)
+
+
+class IncidentCreateSerializer(serializers.Serializer):
+    """Options for POST /api/scenarios/{id}/incidents/.  Everything is optional: no body means a random incident."""
+
+    incident_type = serializers.ChoiceField(choices=Scenario.Type.choices, required=False)
+    seed = serializers.IntegerField(min_value=0, max_value=2**31 - 1, required=False)
+    lng = serializers.FloatField(min_value=-180, max_value=180, required=False)
+    lat = serializers.FloatField(min_value=-85, max_value=85, required=False)
+
+    def validate(self, attrs):
+        """lng and lat only make sense together."""
+        if ("lng" in attrs) != ("lat" in attrs):
+            raise serializers.ValidationError("Give both lng and lat, or neither (neither means a random spot).")
+        return attrs

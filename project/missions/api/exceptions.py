@@ -8,10 +8,27 @@ import logging
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError
 from rest_framework import status
+from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.views import exception_handler
 
 logger = logging.getLogger(__name__)
+
+
+class UpstreamUnavailable(APIException):
+    """An outside service (OpenStreetMap's Overpass API) failed: 502 Bad Gateway, not the client's fault."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    default_detail = "An upstream service is unavailable."
+    default_code = "upstream_unavailable"
+
+
+class NoRoverAvailable(APIException):
+    """The request was valid but cannot be done right now (no rover can reach the incident): 409 Conflict."""
+
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "No rover can reach this incident."
+    default_code = "no_rover_available"
 
 
 def api_exception_handler(exc, context):
