@@ -1,0 +1,15 @@
+# Keep the build context small and keep secrets and local state out of the image.
+.git
+.gitignore
+.env
+.env.*
+*.md
+**/__pycache__
+**/*.py[cod]
+.venv
+venv
+staticfiles
+*.sqlite3
+.DS_Store
+.idea
+.vscode

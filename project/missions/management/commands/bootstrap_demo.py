@@ -14,8 +14,8 @@ class Command(BaseCommand):
         password = os.environ.get("DEMO_PASSWORD", "")
         User = get_user_model()
         user = None
-        # Only create the demo account if a real password was set (never ship the placeholder).
-        if password and password != "change-me-demo":
+        # Only create the demo account if a real password was set (never ship a template placeholder such as change-me-demo).
+        if password and not password.lower().startswith("change-me"):
             user, created = User.objects.get_or_create(username=username, defaults={"is_staff": False})
             if created:
                 user.set_password(password)

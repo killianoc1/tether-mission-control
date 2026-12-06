@@ -1,0 +1,6 @@
+# Caddy: HTTPS for the public hostname.  {$DOMAIN} comes from the environment (docker-compose.prod.yml).
+# With a real hostname Caddy obtains a Let's Encrypt certificate by itself, renews it, and redirects http:// to https://.
+{$DOMAIN} {
+	encode gzip zstd
+	reverse_proxy nginx:80
+}

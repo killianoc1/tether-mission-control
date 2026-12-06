@@ -1,0 +1,46 @@
+# Production overlay: adds automatic HTTPS in front of the stack.  Use it together with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# What changes compared with the local setup
+#   caddy    new   the ONLY public entry point: ports 80 and 443, gets and renews a free Let's Encrypt certificate, and
+#                  passes requests to nginx (which serves /static/ and proxies to Gunicorn).  It sets X-Forwarded-Proto: https,
+#                  which nginx hands on to Django so it knows the original request was secure.
+#   nginx    no longer publishes a port to the host (it is reached only by caddy, over the frontend network)
+#   pgadmin  not started (needs --profile admin): a database admin UI has no place on a public server, and it is memory-hungry
+#
+# Needs DOMAIN in .env (see deploy/production.env.example), and ports 80 and 443 open in the cloud firewall.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: tether_caddy
+    restart: unless-stopped
+    depends_on:
+      nginx:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env, e.g. tether-killian.westeurope.cloudapp.azure.com}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data              # the certificate and its account key: keep it, or every restart asks for a new one
+      - caddy_config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+    networks: [frontend]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  nginx:
+    ports: !reset []
+
+  pgadmin:
+    profiles: ["admin"]
+
+volumes:
+  caddy_data:
+  caddy_config:
