@@ -7,7 +7,7 @@ run's trajectory.  Needs a superuser (``manage.py createsuperuser``).
 from django.contrib import admin
 from django.contrib.gis.admin import GISModelAdmin
 
-from .models import Run, RunStep, Scenario, ScenarioFeature
+from .models import Incident, RoverStation, Run, RunStep, Scenario, ScenarioFeature
 
 
 @admin.register(Scenario)
@@ -32,3 +32,15 @@ class RunAdmin(GISModelAdmin):
 @admin.register(RunStep)
 class RunStepAdmin(admin.ModelAdmin):
     list_display = ("run", "step_index", "cell_x", "cell_y", "battery")
+
+
+@admin.register(RoverStation)
+class RoverStationAdmin(GISModelAdmin):
+    list_display = ("code", "specialty", "scenario", "cell_x", "cell_y")
+    list_filter = ("specialty",)
+
+
+@admin.register(Incident)
+class IncidentAdmin(GISModelAdmin):
+    list_display = ("id", "scenario", "incident_type", "station", "distance_m", "used_fallback", "created_at")
+    list_filter = ("incident_type", "used_fallback")

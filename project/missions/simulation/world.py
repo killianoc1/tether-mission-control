@@ -117,6 +117,17 @@ def _grow_clusters(rng: random.Random, size: int, count: int, clusters: int, for
     return cells
 
 
+def _pick_base_and_target(rng: random.Random, size: int) -> tuple[Cell, Cell] | None:
+    """Base in one of the grid's corner regions, target well away from it (None if no cell is far enough)."""
+    edge = max(3, size // 5)
+    bx = rng.randrange(edge) if rng.random() < 0.5 else size - 1 - rng.randrange(edge)
+    by = rng.randrange(edge) if rng.random() < 0.5 else size - 1 - rng.randrange(edge)
+    base = (bx, by)
+    min_dist = int(0.55 * 2 * (size - 1))
+    far = [(x, y) for x in range(size) for y in range(size) if manhattan((x, y), base) >= min_dist]
+    return (base, rng.choice(far)) if far else None
+
+
 def generate_world(
     seed: int, scenario_type: str, size: int = 15, battery: float = 120.0
 ) -> GridWorld:
@@ -131,21 +142,10 @@ def generate_world(
     for attempt in range(400):
         rng = random.Random(f"tether:{seed}:{scenario_type}:{size}:{attempt}")
 
-        # Base in one of the grid's corner regions, target in the opposite half.
-        edge = max(3, size // 5)
-        bx = rng.randrange(edge) if rng.random() < 0.5 else size - 1 - rng.randrange(edge)
-        by = rng.randrange(edge) if rng.random() < 0.5 else size - 1 - rng.randrange(edge)
-        base = (bx, by)
-        min_dist = int(0.55 * 2 * (size - 1))  # target well away from the base
-        far = [
-            (x, y)
-            for x in range(size)
-            for y in range(size)
-            if manhattan((x, y), base) >= min_dist
-        ]
-        if not far:
+        picked = _pick_base_and_target(rng, size)
+        if picked is None:
             continue
-        target = rng.choice(far)
+        base, target = picked
 
         reserved = {base, target}
         obstacles = _grow_clusters(
@@ -168,4 +168,33 @@ def generate_world(
     raise ValueError(
         "Could not generate a feasible scenario for these settings - try a larger "
         "battery, a smaller grid, or a different seed."
+    )
+
+
+def world_from_cells(
+    seed: int, scenario_type: str, size: int, battery: float,
+    obstacles: set[Cell], hazards: set[Cell],
+) -> GridWorld:
+    """Build a feasible world from *given* obstacle and hazard cells (e.g. rasterised from OpenStreetMap).
+
+    Only the base and target are chosen by the seed: the first seeded pair whose cells are free and whose
+    round trip fits in 85 % of the battery wins.  Raises ``ValueError`` if no pair works (e.g. the area is
+    almost entirely buildings or water).
+    """
+    for attempt in range(400):
+        rng = random.Random(f"tether-osm:{seed}:{scenario_type}:{size}:{attempt}")
+        picked = _pick_base_and_target(rng, size)
+        if picked is None:
+            continue
+        base, target = picked
+        if base in obstacles or target in obstacles:
+            continue
+        world = GridWorld(size=size, base=base, target=target, obstacles=set(obstacles), hazards=set(hazards) - {base, target})
+        outbound = shortest_path(world, base, target)
+        inbound = shortest_path(world, target, base) if outbound else None
+        if outbound and inbound and outbound[1] + inbound[1] <= 0.85 * battery:
+            return world
+    raise ValueError(
+        "The real-world map here is too blocked to plan a rover mission (too many buildings or too much water). "
+        "Pick a more open spot, use a larger battery, or untick the OpenStreetMap option."
     )

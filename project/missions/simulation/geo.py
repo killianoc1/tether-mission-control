@@ -15,14 +15,14 @@ METRES_PER_DEG_LAT = 111_320.0
 SRID = 4326
 
 
-def _deg_per_metre(lat: float) -> tuple[float, float]:
+def deg_per_metre(lat: float) -> tuple[float, float]:
     """Return (degrees longitude per metre, degrees latitude per metre) at ``lat``."""
     return 1.0 / (METRES_PER_DEG_LAT * math.cos(math.radians(lat))), 1.0 / METRES_PER_DEG_LAT
 
 
 def cell_corners(origin_lng: float, origin_lat: float, cell_size_m: float, x: int, y: int):
     """(west, south, east, north) of cell ``(x, y)``."""
-    dlng, dlat = _deg_per_metre(origin_lat)
+    dlng, dlat = deg_per_metre(origin_lat)
     west = origin_lng + x * cell_size_m * dlng
     south = origin_lat + y * cell_size_m * dlat
     return west, south, west + cell_size_m * dlng, south + cell_size_m * dlat
@@ -54,8 +54,30 @@ def grid_extent(origin_lng: float, origin_lat: float, cell_size_m: float, size: 
 
 def origin_for_base(base_lng: float, base_lat: float, cell_size_m: float, base_x: int, base_y: int):
     """South-west grid corner such that the *centre* of the base cell is at (base_lng, base_lat)."""
-    dlng, dlat = _deg_per_metre(base_lat)
+    dlng, dlat = deg_per_metre(base_lat)
     return (
         base_lng - (base_x + 0.5) * cell_size_m * dlng,
         base_lat - (base_y + 0.5) * cell_size_m * dlat,
     )
+
+
+def origin_for_centre(centre_lng: float, centre_lat: float, cell_size_m: float, size: int):
+    """South-west grid corner such that the middle of the whole grid is at (centre_lng, centre_lat).
+
+    Used for OpenStreetMap scenarios, where the grid must sit exactly over the area the user picked
+    (the base cell is then chosen by the seed, so it ends up a few cells away from that point).
+    """
+    dlng, dlat = deg_per_metre(centre_lat)
+    half = size * cell_size_m / 2
+    return centre_lng - half * dlng, centre_lat - half * dlat
+
+
+def cell_at(origin_lng: float, origin_lat: float, cell_size_m: float, size: int, lng: float, lat: float):
+    """The grid cell ``(x, y)`` containing a real-world point, or ``None`` if it is outside the grid.
+
+    The reverse of :func:`cell_corners`: used when a user clicks the map to report an incident.
+    """
+    dlng, dlat = deg_per_metre(origin_lat)
+    x = math.floor((lng - origin_lng) / (cell_size_m * dlng))
+    y = math.floor((lat - origin_lat) / (cell_size_m * dlat))
+    return (x, y) if 0 <= x < size and 0 <= y < size else None
