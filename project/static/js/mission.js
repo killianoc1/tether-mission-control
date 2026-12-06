@@ -1,4 +1,6 @@
-/* Mission map: layers, agent trajectories, replay slider, spatial metrics, click-to-query. */
+/* Mission map: layers, agent trajectories, replay slider, spatial metrics, click-to-query.
+ * The self-contained features live in their own files, loaded before this one: replay.js (telemetry), dispatch.js (emergency
+ * dispatch), location.js (GPS check), analysis.js (danger zones, safe ground) and owner.js (edit, re-run, delete). */
 (function () {
   'use strict';
   const { api, esc, createMap, fmt } = window.Tether;
@@ -8,12 +10,16 @@
   const root = document.getElementById('mission');
   const scenarioId = root.dataset.scenarioId;
   const canEdit = root.dataset.canEdit === '1';
+  // Scenario numbers the telemetry needs to turn positions into readings (radio range in metres, full battery).
+  const BATTERY = Number(root.dataset.battery) || 100;
+  const COMM_RADIUS_M = (Number(root.dataset.commCells) || 8) * (Number(root.dataset.cellSize) || 25);
+  const sceneInfo = { base: null, target: null, hazardCells: new Set() };   // filled by drawLayers()
 
   // Okabe-Ito colours + distinct dash patterns so lines stay distinguishable without relying on colour alone.
   const AGENT_STYLES = {
-    astar: { colour: '#0072B2', dash: null, weight: 4, label: 'A*' },
+    astar: { colour: '#36d6e7', dash: null, weight: 4, label: 'A*' },
   };
-  const FALLBACK = ['#56B4E9', '#D55E00', '#F0E442', '#999999'];
+  const FALLBACK = ['#f0e442', '#ff8a3d', '#c792ea', '#aaaaaa'];
   const styleFor = (agent, i) => AGENT_STYLES[agent] || { colour: FALLBACK[i % FALLBACK.length], dash: '6 3 1 3', weight: 4, label: agent };
 
   const showError = (msg) => { const el = document.getElementById('page-error'); el.textContent = msg; el.classList.remove('d-none'); };
@@ -27,6 +33,8 @@
   let maxStep = 0;
   let playing = false;
   let timer = null;
+  let speed = 1;              // replay speed multiplier (0.5x to 4x)
+  let followRover = false;    // keep the rover centred while it moves
 
   // Small helper: a round/square labelled marker (B, T, !, agent initials) built as a Leaflet divIcon.
   const pin = (cls, text, size = 28) => L.divIcon({
@@ -34,25 +42,32 @@
     iconSize: [size, size], iconAnchor: [size / 2, size / 2], popupAnchor: [0, -size / 2],
   });
 
+  // Wire up the features that have their own files.  ``gps.check`` is used by the "Check this spot" button below.
+  const gps = window.Tether.Location.init({ map, scenarioId, pin });
+  window.Tether.Analysis.init({ map, scenarioId, showError });
+  window.Tether.Owner.init({ scenarioId, canEdit, showError });
+
   /* --------------------------------------------------------------------- layers */
   // Draw the static parts of the scenario (grid, obstacles, hazards, coverage zone, base and target).
   // Each kind goes in its own layer group so the checkboxes can show or hide it.
   function drawLayers(layers) {
-    L.geoJSON(layers.extent, { style: { color: '#0b1f33', weight: 2, fill: false } }).addTo(layerGroups.grid);
+    L.geoJSON(layers.extent, { style: { color: '#1b9aaa', weight: 2, fill: false } }).addTo(layerGroups.grid);
     L.geoJSON(layers.obstacles, {
-      style: { color: '#2b3239', weight: 1, fillColor: '#3d4752', fillOpacity: 0.85 },
+      style: { color: '#aab4be', weight: 1, fillColor: '#7b8794', fillOpacity: 0.8 },
       onEachFeature: (f, l) => l.bindTooltip(`Obstacle (cell ${f.properties.cell_x}, ${f.properties.cell_y}) - impassable`),
     }).addTo(layerGroups.obstacles);
     L.geoJSON(layers.hazards, {
-      style: { color: '#d55e00', weight: 2, dashArray: '4 3', fillColor: '#d55e00', fillOpacity: 0.4 },
+      style: { color: '#e0742a', weight: 2, dashArray: '4 3', fillColor: '#e0742a', fillOpacity: 0.4 },
       onEachFeature: (f, l) => l.bindTooltip(`Hazard (cell ${f.properties.cell_x}, ${f.properties.cell_y}) - ${f.properties.cost_multiplier}x battery cost`),
     }).addTo(layerGroups.hazards);
     if (layers.coverage) {
-      L.geoJSON(layers.coverage, { style: { color: '#009e73', weight: 2, fillColor: '#009e73', fillOpacity: 0.08 }, interactive: false })
+      L.geoJSON(layers.coverage, { style: { color: '#1fbf8f', weight: 2, fillColor: '#1fbf8f', fillOpacity: 0.08 }, interactive: false })
         .addTo(layerGroups.coverage);
     }
     // GeoJSON coordinates are [lng, lat]; Leaflet markers want [lat, lng], hence [by, bx] below.
     const [bx, by] = layers.base.coordinates, [tx, ty] = layers.target.coordinates;
+    sceneInfo.base = [bx, by]; sceneInfo.target = [tx, ty];
+    sceneInfo.hazardCells = new Set(layers.hazards.features.map((f) => `${f.properties.cell_x},${f.properties.cell_y}`));
     L.marker([by, bx], { icon: pin('pin-base', 'B'), title: 'Base station', zIndexOffset: 500 }).bindPopup('<strong>Base station</strong><br>Mission starts and must end here.').addTo(map);
     L.marker([ty, tx], { icon: pin('pin-target', 'T'), title: 'Target', zIndexOffset: 500 }).bindPopup('<strong>Target</strong><br>The rover must find this location.').addTo(map);
     map.fitBounds(L.geoJSON(layers.extent).getBounds().pad(0.1));
@@ -65,8 +80,8 @@
       const style = styleFor(r.agent, i);
       // The replay API sends each step as [lng, lat, battery, cell_x, cell_y]; swap to [lat, lng] for Leaflet.
       const latlngs = r.positions.map((p) => [p[1], p[0]]);
-      const full = L.polyline(latlngs, { color: style.colour, weight: style.weight, dashArray: style.dash, opacity: 0.35 }).addTo(map);
-      const trail = L.polyline([latlngs[0]], { color: style.colour, weight: style.weight + 1, dashArray: style.dash, opacity: 0.95 }).addTo(map);
+      const full = L.polyline(latlngs, { color: style.colour, weight: style.weight, dashArray: style.dash, className: 'route-ghost' }).addTo(map);
+      const trail = L.polyline([latlngs[0]], { color: style.colour, weight: style.weight + 1, dashArray: style.dash, opacity: 0.95, className: 'route-trail' }).addTo(map);
       const marker = L.marker(latlngs[0], {
         icon: pin(`pin-agent`, esc(style.label.charAt(0)), 24), zIndexOffset: 1000 + i, title: style.label,
       }).addTo(map);
@@ -94,6 +109,16 @@
       li.querySelector('input').addEventListener('change', (e) => toggleAgent(r, e.target.checked));
       ul.appendChild(li);
     });
+    // Telemetry follows the first run (A*): battery, signal, distance to target and the charts.
+    if (runsState.length) {
+      const lead = runsState[0];
+      window.Tether.Telemetry.init({
+        positions: lead.positions, base: sceneInfo.base, target: sceneInfo.target, battery: BATTERY,
+        commRadiusM: COMM_RADIUS_M, hazardCells: sceneInfo.hazardCells, success: Boolean(lead.metrics && lead.metrics.success),
+      });
+    } else {
+      ['play-btn', 'restart-btn', 'back-btn', 'fwd-btn', 'step-slider', 'speed-select', 'follow-sw'].forEach((id) => { document.getElementById(id).disabled = true; });
+    }
     setStep(0, false);
   }
 
@@ -117,6 +142,8 @@
       lines.push(`${r.style.label} battery ${battery.toFixed(1)}${done ? (r.metrics && r.metrics.success ? ' (home)' : ' (ended)') : ''}`);
     });
     document.getElementById('step-label').textContent = `Step ${step} / ${maxStep}`;
+    window.Tether.Telemetry.update(step);
+    if (followRover && runsState[0]) map.panTo(runsState[0].latlngs[Math.min(step, runsState[0].latlngs.length - 1)], { animate: true, duration: 0.15, noMoveStart: true });
     document.getElementById('step-slider').value = String(step);
     if (announce !== false) document.getElementById('step-status').textContent = lines.join(' | ');
   }
@@ -134,9 +161,17 @@
         const next = Number(slider.value) + 1;
         if (next > maxStep) { setPlaying(false); document.getElementById('step-status').textContent = 'Replay finished.'; return; }
         setStep(next, false);
-      }, 180);
+      }, 180 / speed);
     }
   }
+
+  // Replay controls: restart, single-step back/forward, speed and follow.
+  const stepBy = (delta) => { setPlaying(false); setStep(Math.max(0, Math.min(maxStep, Number(document.getElementById('step-slider').value) + delta)), true); };
+  document.getElementById('restart-btn').addEventListener('click', () => { setPlaying(false); setStep(0, true); });
+  document.getElementById('back-btn').addEventListener('click', () => stepBy(-1));
+  document.getElementById('fwd-btn').addEventListener('click', () => stepBy(1));
+  document.getElementById('speed-select').addEventListener('change', (e) => { speed = Number(e.target.value); if (playing) setPlaying(true); });
+  document.getElementById('follow-sw').addEventListener('change', (e) => { followRover = e.target.checked; if (followRover) setStep(Number(document.getElementById('step-slider').value), false); });
 
   document.getElementById('play-btn').addEventListener('click', () => {
     const slider = document.getElementById('step-slider');
@@ -190,60 +225,24 @@
   // Q1: clicking anywhere asks PostGIS (KNN query) for the 3 nearest hazards/obstacles, in metres,
   // and shows them in a popup with dotted lines drawn to each one.
   map.on('click', async (e) => {
+    if (window.Tether.Dispatch && window.Tether.Dispatch.claimClick(e)) return;   // "Place on map" uses this click
     queryLayer.clearLayers();
     try {
       const rows = await api(`/api/scenarios/${scenarioId}/nearest/?lng=${e.latlng.lng}&lat=${e.latlng.lat}&limit=3`);
       if (!rows.length) return;
       const items = rows.map((r) => `<li>${esc(r.kind)} at cell (${r.cell_x}, ${r.cell_y}): <strong>${r.distance_m} m</strong></li>`).join('');
       rows.forEach((r) => L.polyline([e.latlng, [r.lat, r.lng]], { color: '#444', weight: 2, dashArray: '2 5', interactive: false }).addTo(queryLayer));
-      L.popup().setLatLng(e.latlng).setContent(`<strong>Nearest hazards / obstacles</strong><ol class="ps-3 mb-0">${items}</ol>`).openOn(map);
+      const popup = L.popup().setLatLng(e.latlng)
+        .setContent(`<strong>Nearest hazards / obstacles</strong><ol class="ps-3 mb-0">${items}</ol>` +
+          '<button type="button" class="btn btn-sm btn-outline-primary mt-2" data-check>Check this spot</button>')
+        .openOn(map);
+      const checkBtn = popup.getElement() && popup.getElement().querySelector('[data-check]');
+      if (checkBtn) checkBtn.addEventListener('click', () => {
+        map.closePopup(); queryLayer.clearLayers();
+        gps.check(e.latlng.lat, e.latlng.lng).catch((err) => gps.showMessage(err.message));
+      });
     } catch (err) { showError(err.message); }
   });
-
-  /* ------------------------------------------------------------------------ owner actions */
-  if (canEdit) {
-    // Edit mode: rename / re-describe the scenario via PATCH (geometry is derived from the seed, so not editable).
-    const editBtn = document.getElementById('edit-btn');
-    const editForm = document.getElementById('edit-scenario-form');
-    const editError = document.getElementById('edit-error');
-    const editModal = new bootstrap.Modal(document.getElementById('editScenarioModal'));
-    editBtn.classList.remove('d-none');
-    editBtn.addEventListener('click', () => {
-      document.getElementById('e-name').value = editBtn.dataset.name;
-      document.getElementById('e-desc').value = editBtn.dataset.description;
-      editError.classList.add('d-none');
-      editModal.show();
-    });
-    editForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const save = document.getElementById('edit-save-btn');
-      const name = document.getElementById('e-name').value.trim();
-      const description = document.getElementById('e-desc').value.trim();
-      editError.classList.add('d-none');
-      if (!name) { editError.textContent = 'Name is required.'; editError.classList.remove('d-none'); return; }
-      save.disabled = true; save.textContent = 'Saving...';
-      try {
-        await api(`/api/scenarios/${scenarioId}/`, { method: 'PATCH', body: { name, description } });
-        window.location.reload();
-      } catch (err) {
-        editError.textContent = err.message; editError.classList.remove('d-none');
-        save.disabled = false; save.textContent = 'Save changes';
-      }
-    });
-
-    const rerun = document.getElementById('rerun-btn'), del = document.getElementById('delete-btn');
-    rerun.classList.remove('d-none'); del.classList.remove('d-none');
-    rerun.addEventListener('click', async () => {
-      rerun.disabled = true; rerun.textContent = 'Running...';
-      try { await api(`/api/scenarios/${scenarioId}/simulate/`, { method: 'POST', body: { replace: true } }); window.location.reload(); }
-      catch (err) { showError(err.message); rerun.disabled = false; rerun.textContent = 'Re-run route'; }
-    });
-    del.addEventListener('click', async () => {
-      if (!window.confirm('Delete this scenario and all of its runs?')) return;
-      try { await api(`/api/scenarios/${scenarioId}/`, { method: 'DELETE' }); window.location.href = '/'; }
-      catch (err) { showError(err.message); }
-    });
-  }
 
   /* ----------------------------------------------------------------------------- start */
   (async function init() {
@@ -255,6 +254,8 @@
         api(`/api/scenarios/${scenarioId}/replay/`),
       ]);
       drawLayers(layers);
+      // The rover fleet and incident dispatch load themselves; a failure there is shown in their own card.
+      window.Tether.Dispatch.init({ map, scenarioId, canEdit, getSpeed: () => speed });
       buildAgents(replay, metrics);
       const pnrByRun = await loadPointsOfNoReturn(metrics);
       renderMetrics(metrics, pnrByRun);

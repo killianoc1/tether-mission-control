@@ -26,3 +26,25 @@ def scenario_detail(request, pk: int):
 def about(request):
     """Short user guide."""
     return render(request, "missions/about.html")
+
+
+# ---- Progressive Web App files ---------------------------------------------------------------
+# The manifest and service worker are templates (not plain static files) so they can use {% static %}
+# and {% url %}.  The service worker must be served from the site root so its scope covers every page.
+
+def manifest(request):
+    """Web app manifest: name, colours and icons that make the site installable on a phone."""
+    return render(request, "pwa/manifest.webmanifest", content_type="application/manifest+json")
+
+
+def service_worker(request):
+    """The service worker script (offline caching).  Served at /sw.js with root scope, never cached."""
+    response = render(request, "pwa/sw.js", content_type="application/javascript")
+    response["Service-Worker-Allowed"] = "/"
+    response["Cache-Control"] = "no-cache"
+    return response
+
+
+def offline(request):
+    """Fallback page the service worker shows when a page is not cached and the network is down."""
+    return render(request, "pwa/offline.html")

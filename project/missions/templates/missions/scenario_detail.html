@@ -9,7 +9,9 @@
 {% block content %}
 <div id="mission" data-scenario-id="{{ scenario.id }}"
      data-can-edit="{% if user.is_authenticated and user.is_staff or user.is_authenticated and scenario.owner_id == user.id %}1{% endif %}"
-     data-signed-in="{% if user.is_authenticated %}1{% endif %}">
+     data-signed-in="{% if user.is_authenticated %}1{% endif %}"
+     data-cell-size="{{ scenario.cell_size_m }}" data-comm-cells="{{ scenario.comm_radius_cells }}"
+     data-battery="{{ scenario.initial_battery }}">
 
   <nav aria-label="Breadcrumb"><a href="{% url 'dashboard' %}" class="small">&larr; All scenarios</a></nav>
   <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 my-2">
@@ -17,6 +19,7 @@
       <h1 class="h3 mb-1">{{ scenario.name }}</h1>
       <div class="text-secondary small">
         <span class="badge type-badge type-{{ scenario.scenario_type }}">{{ scenario.get_scenario_type_display }}</span>
+        {% if scenario.hazard_source == "osm" %}<span class="badge pill-osm" title="Hazards and obstacles come from real OpenStreetMap features">Real OpenStreetMap data</span>{% endif %}
         seed {{ scenario.seed }} &middot; {{ scenario.grid_size }}&times;{{ scenario.grid_size }} grid &middot;
         {{ scenario.cell_size_m|floatformat:"-1" }} m cells &middot; battery {{ scenario.initial_battery|floatformat:"-1" }}
       </div>
@@ -32,24 +35,108 @@
 
   <div id="page-error" class="alert alert-danger d-none" role="alert"></div>
 
-  <div class="row g-3">
-    <div class="col-12 col-lg-8">
-      <div id="map" class="map map-lg" role="application"
-           aria-label="Mission map. Click anywhere to find the nearest hazards. A table of results is below the map."></div>
-      <div class="card mt-2">
+  <div class="row g-3 mission-layout">
+    <div class="col-12 col-lg-8 mission-main">
+      <div class="map-wrap">
+        <div id="map" class="map map-lg" role="application"
+             aria-label="Mission map. Click anywhere to find the nearest hazards. A table of results is below the map."></div>
+        {# Pop-up shown while a dispatched rover drives to an incident (filled in by dispatch.js). #}
+        <div id="dispatch-banner" class="dispatch-banner d-none" role="status" aria-live="polite"></div>
+      </div>
+      <div class="card mt-2 replay-card">
         <div class="card-body py-2">
-          <div class="d-flex align-items-center gap-2">
-            <button id="play-btn" class="btn btn-sm btn-primary" type="button" aria-pressed="false">Play</button>
+          <div class="d-flex flex-wrap align-items-center gap-2">
+            <div class="btn-group btn-group-sm" role="group" aria-label="Replay controls">
+              <button id="restart-btn" class="btn btn-outline-secondary" type="button" aria-label="Back to start" title="Back to start">&#9198;</button>
+              <button id="back-btn" class="btn btn-outline-secondary" type="button" aria-label="Previous step" title="Previous step">&#9664;</button>
+              <button id="play-btn" class="btn btn-primary px-3" type="button" aria-pressed="false">Play</button>
+              <button id="fwd-btn" class="btn btn-outline-secondary" type="button" aria-label="Next step" title="Next step">&#9654;</button>
+            </div>
+            <label for="speed-select" class="visually-hidden">Replay speed</label>
+            <select id="speed-select" class="form-select form-select-sm w-auto" title="Replay speed">
+              <option value="0.5">0.5&times;</option><option value="1" selected>1&times;</option>
+              <option value="2">2&times;</option><option value="4">4&times;</option>
+            </select>
+            <div class="form-check form-switch mb-0 ms-auto">
+              <input class="form-check-input" type="checkbox" role="switch" id="follow-sw">
+              <label class="form-check-label small" for="follow-sw">Follow rover</label>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2 mt-2">
             <label for="step-slider" class="visually-hidden">Replay step</label>
             <input id="step-slider" type="range" class="form-range flex-grow-1" min="0" max="0" value="0" step="1">
-            <span id="step-label" class="small text-nowrap" style="min-width:5.5rem">Step 0</span>
+            <span id="step-label" class="small text-nowrap text-end" style="min-width:6.5rem">Step 0</span>
           </div>
           <div id="step-status" class="small text-secondary mt-1" role="status"></div>
         </div>
       </div>
     </div>
 
-    <div class="col-12 col-lg-4">
+    {# On wide screens this column scrolls on its own, so the map stays in view (see .mission-layout in app.css). #}
+    <div class="col-12 col-lg-4 mission-side" tabindex="0" role="region" aria-label="Mission panels: dispatch, telemetry, layers and analysis">
+      <div class="card mb-3 dispatch-card">
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <h2 class="h6 mb-0">Emergency dispatch</h2>
+            <span id="fleet-count" class="pill">Rovers</span>
+          </div>
+          <p class="small text-secondary mb-2">Report an emergency and the closest rover equipped for it is sent out. A flood needs a water rover, a fire needs a fire rover, and so on.</p>
+          {% if user.is_authenticated %}
+          <div class="d-flex flex-wrap gap-2 mb-2">
+            <button id="incident-btn" class="btn btn-sm btn-accent" type="button">Random incident</button>
+            <button id="place-btn" class="btn btn-sm btn-outline-primary" type="button" aria-pressed="false">Place on map</button>
+            <button id="clear-incidents-btn" class="btn btn-sm btn-outline-secondary d-none" type="button">Clear history</button>
+          </div>
+          {% else %}
+          <p class="small mb-2"><a href="{% url 'login' %}?next={{ request.path|urlencode }}">Sign in</a> to report an incident.</p>
+          {% endif %}
+          <div id="dispatch-result" class="small" role="status" aria-live="polite"></div>
+          <h3 class="h6 mt-3 mb-1">Fleet</h3>
+          <ul id="fleet-list" class="list-unstyled small mb-0"><li class="text-secondary">Loading...</li></ul>
+          <h3 class="h6 mt-3 mb-1">Recent incidents</h3>
+          <ul id="incident-list" class="list-unstyled small mb-0"><li class="text-secondary">Loading...</li></ul>
+        </div>
+      </div>
+      <div class="card mb-3 tele-card">
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <h2 class="h6 mb-0">Live telemetry</h2>
+            <span id="t-phase" class="tele-phase" data-phase="go">Waiting for a run</span>
+          </div>
+          <p id="tele-empty" class="small text-secondary mb-0">No route yet. Use <em>Re-run route</em> to plan one, then replay it here.</p>
+          <div id="tele-body" class="d-none">
+            <div class="tele-grid">
+              <div class="tele-tile">
+                <div class="tele-label">Battery</div>
+                <div class="tele-value"><span id="t-battery">0</span> <small id="t-battery-pct" class="text-secondary"></small></div>
+                <div class="tele-bar" aria-hidden="true"><div id="t-battery-bar" class="tele-bar-fill"></div></div>
+              </div>
+              <div class="tele-tile">
+                <div class="tele-label">Radio signal</div>
+                <div class="tele-value"><span id="t-signal">-</span> <small id="t-signal-pct" class="text-secondary"></small></div>
+                <div id="t-signal-bars" class="tele-signal" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+              </div>
+              <div class="tele-tile">
+                <div class="tele-label">To target</div>
+                <div class="tele-value" id="t-target">-</div>
+              </div>
+              <div class="tele-tile">
+                <div class="tele-label">Terrain</div>
+                <div class="tele-value" id="t-terrain">-</div>
+              </div>
+            </div>
+            <div class="small text-secondary mt-2">Distance driven: <strong id="t-travelled" class="text-body">0 m</strong></div>
+            <hr class="my-2">
+            <div class="tele-chart-row"><span>Battery</span><strong id="c-battery"></strong></div>
+            <div id="chart-battery"></div>
+            <div class="tele-chart-row"><span>Radio signal</span><strong id="c-signal"></strong></div>
+            <div id="chart-signal"></div>
+            <div class="tele-chart-row"><span>Distance to target</span><strong id="c-target"></strong></div>
+            <div id="chart-target"></div>
+            <p class="form-text mb-0 mt-1">Orange ticks on the battery chart are steps spent in hazards. Signal falls to zero at the edge of the base's radio range.</p>
+          </div>
+        </div>
+      </div>
       <div class="card mb-3">
         <div class="card-body">
           <h2 class="h6">Rover</h2>
@@ -59,11 +146,39 @@
       </div>
       <div class="card mb-3">
         <div class="card-body">
+          <h2 class="h6">Spatial analysis</h2>
+          {# Q6 and Q7 overlays are loaded from the API the first time they are switched on. #}
+          <div class="form-check form-switch">
+            <input class="form-check-input" type="checkbox" role="switch" id="sw-clusters" data-analysis="clusters">
+            <label class="form-check-label" for="sw-clusters">Danger zones <span class="text-secondary small">(hazard clusters)</span></label>
+          </div>
+          <div class="form-text mb-2" id="note-clusters" role="status"></div>
+          <div class="form-check form-switch">
+            <input class="form-check-input" type="checkbox" role="switch" id="sw-safe" data-analysis="safe">
+            <label class="form-check-label" for="sw-safe">Safe ground <span class="text-secondary small">(coverage minus hazards)</span></label>
+          </div>
+          <div class="form-text mb-2" id="note-safe" role="status"></div>
+          <hr class="my-2">
+          <h3 class="h6">My location</h3>
+          <div class="d-flex flex-wrap gap-2 mb-2">
+            <button id="locate-btn" class="btn btn-sm btn-primary" type="button">Check my location</button>
+            <button id="track-btn" class="btn btn-sm btn-outline-primary" type="button" aria-pressed="false">Track me</button>
+          </div>
+          <div id="location-result" class="small text-secondary" role="status" aria-live="polite">
+            Uses your device's GPS. On a computer, click the map and choose <em>Check this spot</em> instead.
+          </div>
+        </div>
+      </div>
+      <div class="card mb-3">
+        <div class="card-body">
           <h2 class="h6">Legend</h2>
-          <div class="mb-1"><span class="swatch-box" style="border:2px solid #0b1f33"></span>Grid extent</div>
+          <div class="mb-1"><span class="swatch-box swatch-extent"></span>Grid extent</div>
           <div class="mb-1"><span class="swatch-box swatch-obstacle"></span>Obstacles (impassable)</div>
           <div class="mb-1"><span class="swatch-box swatch-hazard"></span>Hazards (1.5&times; battery cost)</div>
           <div class="mb-1"><span class="swatch-box swatch-coverage"></span>Communication coverage</div>
+          <div class="mb-1"><span class="swatch-box swatch-cluster"></span>Danger zone outline <span class="text-secondary">(switch on)</span></div>
+          <div class="mb-1"><span class="swatch-box swatch-safe"></span>Safe ground <span class="text-secondary">(switch on)</span></div>
+          <div class="mb-1"><span class="swatch-box swatch-station"></span>Rover station <span class="text-secondary">(letter = specialty)</span></div>
         </div>
       </div>
       <div class="card">
@@ -72,7 +187,8 @@
           <ul class="mb-0 ps-3">
             <li><strong>B</strong> is the base, <strong>T</strong> is the target.</li>
             <li>The rover must reach <strong>T</strong> and get back to <strong>B</strong> before the battery hits zero.</li>
-            <li><strong>Click the map</strong> to find the nearest hazards or obstacles.</li>
+            <li><strong>Click the map</strong> to find the nearest hazards or obstacles, then <em>Check this spot</em> to see if it is safe.</li>
+            <li><strong>Check my location</strong> compares your GPS position with the hazards and radio range.</li>
           </ul>
         </div>
       </div>
@@ -84,7 +200,7 @@
   <div class="table-responsive card">
     <table class="table table-sm table-hover align-middle mb-0 metrics-table">
       <caption class="visually-hidden">Per-agent results for this scenario</caption>
-      <thead class="table-light">
+      <thead>
         <tr>
           <th scope="col">Agent</th><th scope="col">Outcome</th><th scope="col" class="text-end">Steps</th>
           <th scope="col" class="text-end">Battery left</th><th scope="col" class="text-end">Path length (m)</th>
@@ -136,4 +252,9 @@
 {% endif %}
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/mission.js' %}"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'js/replay.js' %}"></script>
+<script src="{% static 'js/dispatch.js' %}"></script>
+<script src="{% static 'js/location.js' %}"></script>
+<script src="{% static 'js/analysis.js' %}"></script>
+<script src="{% static 'js/owner.js' %}"></script>
+<script src="{% static 'js/mission.js' %}"></script>{% endblock %}

@@ -1,0 +1,18 @@
+{% load static %}{
+  "name": "TETHER Mission Control",
+  "short_name": "TETHER",
+  "description": "Georeferenced disaster-response rover scenarios, routes and PostGIS spatial analysis.",
+  "id": "/",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1f33",
+  "theme_color": "#0b1f33",
+  "categories": ["navigation", "utilities"],
+  "icons": [
+    {"src": "{% static 'icons/icon-192.png' %}", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "{% static 'icons/icon-512.png' %}", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "{% static 'icons/icon-maskable-512.png' %}", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

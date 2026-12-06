@@ -1,0 +1,22 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1f33">
+  <title>Offline - TETHER Mission Control</title>
+  <link rel="stylesheet" href="{% static 'vendor/bootstrap/bootstrap.min.css' %}">
+  <link rel="stylesheet" href="{% static 'css/app.css' %}">
+</head>
+<body>
+  <main class="container py-5 text-center" style="max-width: 32rem;">
+    <img src="{% static 'icons/icon-192.png' %}" width="96" height="96" alt="" class="mb-3 rounded-4">
+    <h1 class="h3">You are offline</h1>
+    <p class="text-secondary">
+      TETHER could not reach the server. Pages and scenarios you have already opened are still available.
+      Anything new needs a connection.
+    </p>
+    <button class="btn btn-primary" type="button" onclick="location.reload()">Try again</button>
+  </main>
+</body>
+</html>

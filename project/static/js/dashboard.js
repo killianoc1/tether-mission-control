@@ -4,7 +4,8 @@
   const { api, esc, createMap, TYPE_META } = window.Tether;
 
   const map = createMap('map').setView([53.15, -6.3], 9);
-  const markerLayer = L.layerGroup().addTo(map);
+  // Markers that overlap are merged into a numbered cluster; click one (or zoom in) to spread them out.
+  const markerLayer = L.markerClusterGroup({ showCoverageOnHover: false, maxClusterRadius: 45, spiderfyOnMaxZoom: true }).addTo(map);
   const searchLayer = L.layerGroup().addTo(map);
   const listEl = document.getElementById('scenario-list');
   const statusEl = document.getElementById('list-status');
@@ -52,23 +53,31 @@
         .bindPopup(popupHtml(f)).addTo(markerLayer);
       markers.set(f.id, marker);
 
+      const meta = TYPE_META[p.scenario_type] || { letter: '?', colour: '#333' };
       const li = document.createElement('li');
-      li.className = 'list-group-item scenario-item';
+      li.className = 'scenario-card';
       li.innerHTML = `
-        <div class="d-flex justify-content-between align-items-start gap-2">
-          <div>
-            <a class="fw-semibold stretched-link" href="/scenarios/${f.id}/">${esc(p.name)}</a>
-            <div class="small text-secondary">
-              <span class="badge type-badge type-${esc(p.scenario_type)}">${esc(p.scenario_type_label)}</span>
-              seed ${p.seed} &middot; ${p.hazard_count} hazard / ${p.obstacle_count} obstacle cells &middot; ${p.run_count} runs
-              ${nearMap ? ` &middot; <strong>${(nearMap.get(f.id) / 1000).toFixed(1)} km</strong>` : ''}
-            </div>
+        <div class="thumb-wrap">
+          <img class="thumb" src="/api/scenarios/${f.id}/thumbnail/" alt="" width="76" height="76" loading="lazy" decoding="async">
+          <span class="type-dot" style="background:${meta.colour}" aria-hidden="true">${meta.letter}</span>
+        </div>
+        <div class="flex-grow-1 min-w-0">
+          <a class="scenario-name stretched-link" href="/scenarios/${f.id}/">${esc(p.name)}</a>
+          <div class="small text-secondary">${esc(p.scenario_type_label)}${nearMap ? ` &middot; <strong>${(nearMap.get(f.id) / 1000).toFixed(1)} km away</strong>` : ''}</div>
+          <div class="pills">
+            <span class="pill pill-hazard" title="Hazard cells">${p.hazard_count} hazard</span>
+            <span class="pill pill-obstacle" title="Obstacle cells">${p.obstacle_count} obstacle</span>
+            <span class="pill" title="Simulated rover runs">${p.run_count} run${p.run_count === 1 ? '' : 's'}</span>
+            ${p.hazard_source === 'osm'
+              ? '<span class="pill pill-osm" title="Hazards and obstacles come from real OpenStreetMap features">OSM data</span>'
+              : `<span class="pill pill-seed" title="Random seed: the same seed gives the same map">seed ${p.seed}</span>`}
           </div>
         </div>`;
       li.addEventListener('mouseenter', () => marker.openPopup());
       listEl.appendChild(li);
     });
 
+    renderTotals(rows);
     statusEl.textContent = rows.length
       ? `${rows.length} scenario${rows.length === 1 ? '' : 's'}${nearMap ? ' near the picked point' : ''}.`
       : 'No scenarios match.';
@@ -77,6 +86,24 @@
       const bounds = L.latLngBounds(rows.map((f) => [f.geometry.coordinates[1], f.geometry.coordinates[0]]));
       map.fitBounds(bounds.pad(0.25), { maxZoom: 12 });
     }
+  }
+
+  // Header strip: total count plus one chip per disaster type. Clicking a chip filters by that type.
+  function renderTotals(rows) {
+    const el = document.getElementById('totals');
+    const typeSel = document.getElementById('filter-type');
+    const counts = {};
+    rows.forEach((f) => { counts[f.properties.scenario_type] = (counts[f.properties.scenario_type] || 0) + 1; });
+    el.innerHTML = `<span class="total-chip total-all">${rows.length} scenario${rows.length === 1 ? '' : 's'}</span>` +
+      Object.entries(counts).map(([t, n]) => {
+        const m = TYPE_META[t] || { label: t, colour: '#333' };
+        return `<button type="button" class="total-chip" data-type="${esc(t)}" aria-pressed="${typeSel.value === t}">` +
+               `<span class="dot" style="background:${m.colour}"></span>${esc(m.label)} ${n}</button>`;
+      }).join('');
+    el.querySelectorAll('[data-type]').forEach((b) => b.addEventListener('click', () => {
+      typeSel.value = typeSel.value === b.dataset.type ? '' : b.dataset.type;
+      load();
+    }));
   }
 
   // Fetch scenarios from the API (applying the type/name filters) and redraw the map and list.
@@ -99,7 +126,7 @@
   map.on('click', (e) => {
     picked = { lat: e.latlng.lat, lng: e.latlng.lng };
     if (pickedMarker) pickedMarker.setLatLng(e.latlng);
-    else pickedMarker = L.circleMarker(e.latlng, { radius: 7, color: '#0b1f33', weight: 3, fillColor: '#fff', fillOpacity: 1 }).addTo(map);
+    else pickedMarker = L.circleMarker(e.latlng, { radius: 7, color: '#0f3d4a', weight: 3, fillColor: '#fff', fillOpacity: 1 }).addTo(map);
     pickedEl.textContent = `Picked point: ${picked.lat.toFixed(5)}, ${picked.lng.toFixed(5)}`;
   });
 
@@ -111,7 +138,7 @@
       const rows = await api(`/api/scenarios/nearby/?lng=${picked.lng}&lat=${picked.lat}&radius_km=${km}`);
       nearMap = new Map(rows.map((r) => [r.id, Number(r.distance_m)]));
       searchLayer.clearLayers();
-      L.circle([picked.lat, picked.lng], { radius: km * 1000, color: '#0072b2', weight: 2, fillOpacity: 0.05 }).addTo(searchLayer);
+      L.circle([picked.lat, picked.lng], { radius: km * 1000, color: '#0f6e7c', weight: 2, fillOpacity: 0.05 }).addTo(searchLayer);
       render();
       map.fitBounds(searchLayer.getLayers()[0].getBounds());
     } catch (err) {
@@ -142,6 +169,22 @@
       else if (!form.elements.lat.value) { const c = map.getCenter(); form.elements.lat.value = c.lat.toFixed(6); form.elements.lng.value = c.lng.toFixed(6); }
     });
 
+    // Say how big the map will be on the ground, and warn when the other settings are unlikely to suit that size.
+    const areaHint = document.getElementById('area-hint');
+    function updateAreaHint() {
+      const size = Number(form.elements.grid_size.value), cell = Number(form.elements.cell_size_m.value);
+      if (!(size >= 5 && cell >= 5)) { areaHint.textContent = ''; return; }
+      const km = (size * cell) / 1000;
+      const notes = [];
+      if (Number(form.elements.initial_battery.value) < size * 2.5) notes.push('The rover may need more battery to cross a map this wide and come back.');
+      if (Number(form.elements.comm_radius_cells.value) < size / 2) notes.push('A larger comm radius keeps the rover in radio contact.');
+      if (document.getElementById('f-osm').checked && km > 3) notes.push('Large areas make the OpenStreetMap download slow and more likely to time out.');
+      areaHint.textContent = `The map will cover about ${km.toFixed(km < 1 ? 2 : 1)} km \u00d7 ${km.toFixed(km < 1 ? 2 : 1)} km (${size * size} cells). ${notes.join(' ')}`;
+    }
+    ['f-grid', 'f-cell', 'f-battery', 'f-comm', 'f-osm'].forEach((id) => document.getElementById(id).addEventListener('input', updateAreaHint));
+    document.getElementById('f-osm').addEventListener('change', updateAreaHint);
+    updateAreaHint();
+
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       errBox.classList.add('d-none');
@@ -150,12 +193,15 @@
         name: data.name, description: data.description, scenario_type: data.scenario_type,
         lat: Number(data.lat), lng: Number(data.lng),
         initial_battery: Number(data.initial_battery), cell_size_m: Number(data.cell_size_m),
+        grid_size: Number(data.grid_size),
         comm_radius_cells: Number(data.comm_radius_cells),
         run_baselines: document.getElementById('f-run').checked,
+        use_osm: document.getElementById('f-osm').checked,
       };
       if (data.seed !== '') body.seed = Number(data.seed);
       const btn = document.getElementById('create-btn');
-      btn.disabled = true; btn.textContent = 'Generating...';
+      const osm = body.use_osm;
+      btn.disabled = true; btn.textContent = osm ? 'Fetching OpenStreetMap...' : 'Generating...';
       try {
         const created = await api('/api/scenarios/', { method: 'POST', body });
         window.location.href = `/scenarios/${created.id}/`;

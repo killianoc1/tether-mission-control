@@ -6,60 +6,58 @@
    scenario list.  The page ships empty; static/js/dashboard.js fills it from /api/scenarios/.
    The "New scenario" modal further down is rendered only for signed-in users.
 {% endcomment %}
+{% block head %}<link rel="stylesheet" href="{% static 'vendor/leaflet-markercluster/MarkerCluster.css' %}">
+<link rel="stylesheet" href="{% static 'vendor/leaflet-markercluster/MarkerCluster.Default.css' %}">{% endblock %}
+
+{% block nav_actions %}{% if user.is_authenticated %}
+  <button class="btn btn-sm btn-accent" type="button" data-bs-toggle="modal" data-bs-target="#newScenarioModal">+ New scenario</button>
+{% endif %}{% endblock %}
+
 {% block content %}
-<div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
+{# Header strip: title on the left, live totals (filled by dashboard.js) on the right. #}
+<div class="dash-head d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
   <div>
-    <h1 class="h3 mb-1">Disaster-response scenarios</h1>
-    <p class="text-secondary mb-0">Georeferenced rover scenarios. Pick one to replay the rover's route.</p>
+    <h1 class="h4 mb-0">Disaster-response scenarios</h1>
+    <p class="text-secondary small mb-0">Georeferenced rover scenarios. Pick one to replay the rover's route.
+      {% if not user.is_authenticated %}<a href="{% url 'login' %}?next={{ request.path|urlencode }}">Sign in</a> to create your own.{% endif %}</p>
   </div>
-  {% if user.is_authenticated %}
-    <button class="btn btn-primary" type="button" data-bs-toggle="modal" data-bs-target="#newScenarioModal">New scenario</button>
-  {% else %}
-    <a class="btn btn-outline-primary" href="{% url 'login' %}?next={{ request.path|urlencode }}">Sign in to create scenarios</a>
-  {% endif %}
+  <div id="totals" class="d-flex flex-wrap gap-2" aria-label="Scenario totals" role="group"></div>
 </div>
 
-<div class="row g-3">
-  <div class="col-12 col-lg-7">
+<div class="dash">
+  <section class="dash-map" aria-label="Scenario map">
     <div id="map" class="map" role="application" aria-label="Map of scenario base stations. Use the list for keyboard access."></div>
-    <p class="small text-secondary mt-2 mb-0">
-      Click the map to choose a location for a new scenario or a search centre. Markers: E earthquake, W wildfire, F flood, I industrial.
-    </p>
-  </div>
+    <p class="map-hint small text-secondary mb-0">Click the map to pick a search centre or the location of a new scenario.</p>
+  </section>
 
-  <div class="col-12 col-lg-5">
-    <div class="card mb-3">
-      <div class="card-body">
-        <h2 class="h6 mb-3">Find scenarios</h2>
-        <div class="row g-2">
-          <div class="col-6">
-            <label for="filter-type" class="form-label small mb-1">Type</label>
-            <select id="filter-type" class="form-select form-select-sm">
-              <option value="">All types</option>
-              {% for value, label in scenario_types %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
-            </select>
-          </div>
-          <div class="col-6">
-            <label for="filter-q" class="form-label small mb-1">Name contains</label>
-            <input id="filter-q" type="search" class="form-control form-control-sm" placeholder="e.g. flood">
-          </div>
-          <div class="col-6">
-            <label for="near-radius" class="form-label small mb-1">Radius (km)</label>
-            <input id="near-radius" type="number" class="form-control form-control-sm" value="25" min="1" max="500">
-          </div>
-          <div class="col-6 d-flex align-items-end gap-1">
-            <button id="near-btn" class="btn btn-sm btn-outline-primary flex-fill" type="button">Near picked point</button>
-            <button id="near-clear" class="btn btn-sm btn-outline-secondary" type="button" aria-label="Clear proximity search">Clear</button>
-          </div>
+  <section class="dash-panel" aria-label="Scenario list">
+    {# Compact search bar: always visible on desktop, collapsible on a phone. #}
+    <div class="finder">
+      <div class="d-flex gap-2">
+        <input id="filter-q" type="search" class="form-control form-control-sm" placeholder="Search" aria-label="Name contains">
+        <select id="filter-type" class="form-select form-select-sm w-auto" aria-label="Type">
+          <option value="">All types</option>
+          {% for value, label in scenario_types %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+        </select>
+        <button class="btn btn-sm btn-outline-secondary d-lg-none" type="button" data-bs-toggle="collapse"
+                data-bs-target="#near-box" aria-expanded="false" aria-controls="near-box">Near</button>
+      </div>
+      <div id="near-box" class="collapse d-lg-block">
+        <div class="input-group input-group-sm mt-2">
+          <span class="input-group-text">Within</span>
+          <input id="near-radius" type="number" class="form-control" value="25" min="1" max="500" aria-label="Radius in kilometres">
+          <span class="input-group-text">km</span>
+          <button id="near-btn" class="btn btn-outline-primary" type="button">Near picked point</button>
+          <button id="near-clear" class="btn btn-outline-secondary" type="button" aria-label="Clear proximity search">Clear</button>
         </div>
-        <p id="picked" class="small text-secondary mt-2 mb-0">No point picked yet.</p>
+        <p id="picked" class="small text-secondary mt-1 mb-0">No point picked yet.</p>
       </div>
     </div>
 
     <h2 class="h6 visually-hidden">Scenario list</h2>
-    <p id="list-status" class="small text-secondary" role="status">Loading scenarios...</p>
-    <ul id="scenario-list" class="list-group shadow-sm"></ul>
-  </div>
+    <p id="list-status" class="small text-secondary px-1 mt-2 mb-1" role="status">Loading scenarios...</p>
+    <ul id="scenario-list" class="scenario-list list-unstyled"></ul>
+  </section>
 </div>
 
 {% if user.is_authenticated %}
@@ -115,6 +113,24 @@
             <label for="f-comm" class="form-label">Comm radius (cells)</label>
             <input id="f-comm" name="comm_radius_cells" type="number" min="1" max="60" value="8" class="form-control">
           </div>
+          <div class="col-6 col-md-3">
+            <label for="f-grid" class="form-label">Grid size (cells)</label>
+            <input id="f-grid" name="grid_size" type="number" min="5" max="40" value="15" class="form-control">
+          </div>
+          <div class="col-12 col-md-9 d-flex align-items-end">
+            {# Filled in by dashboard.js: how big the map will be on the ground, with warnings for sizes that need more battery or radio range. #}
+            <div id="area-hint" class="form-text mb-2" role="status" aria-live="polite"></div>
+          </div>
+          <div class="col-12">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="f-osm">
+              <label class="form-check-label" for="f-osm">Use real OpenStreetMap hazards</label>
+              <div class="form-text">
+                Rivers, lakes, forest, industry and buildings around the point are fetched live from the Overpass API and become the
+                hazards and obstacles. The grid is centred on the point. Takes a few seconds.
+              </div>
+            </div>
+          </div>
           <div class="col-12">
             <div class="form-check">
               <input class="form-check-input" type="checkbox" id="f-run" checked>
@@ -133,4 +149,5 @@
 {% endif %}
 {% endblock %}
 
-{% block scripts %}<script src="{% static 'js/dashboard.js' %}"></script>{% endblock %}
+{% block scripts %}<script src="{% static 'vendor/leaflet-markercluster/leaflet.markercluster.js' %}"></script>
+<script src="{% static 'js/dashboard.js' %}"></script>{% endblock %}
