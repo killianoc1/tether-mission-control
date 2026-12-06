@@ -48,7 +48,9 @@ services:
     networks: [backend]
     logging: *logging
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      # -h 127.0.0.1 makes it test the real TCP port.  Without it, pg_isready asks over the local socket, which the
+      # database image's temporary first-run server also answers, so "healthy" came too early on a new volume.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 12
