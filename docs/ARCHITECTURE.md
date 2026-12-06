@@ -8,14 +8,18 @@ The diagrams below are Mermaid (rendered by GitHub). PNG copies for reports are 
 flowchart LR
     subgraph Host["Developer machine (Docker)"]
         direction LR
-        subgraph Net["Docker network tether_net - 172.28.0.0/24"]
-            NGINX["nginx<br/>reverse proxy<br/>172.28.0.30"]
-            WEB["web<br/>Django + GeoDjango + DRF<br/>172.28.0.20"]
-            DB[("db<br/>PostgreSQL 16 + PostGIS<br/>172.28.0.10")]
-            PGA["pgadmin 4<br/>172.28.0.40"]
+        subgraph FE["network frontend (outside access)"]
+            NGINX["nginx<br/>reverse proxy + static files"]
+            WEB["web<br/>Gunicorn + Django + GeoDjango + DRF"]
+            PGA["pgadmin 4"]
+        end
+        subgraph BE["network backend (internal: no outside access)"]
+            DB[("db<br/>PostgreSQL 16 + PostGIS")]
+            REL["release (one-off)<br/>migrate, collectstatic, demo data"]
         end
         VOL1[("volume: pgdata")]
         VOL2[("volume: pgadmin_data")]
+        VOL3[("volume: static_files")]
     end
     BROWSER["Browser<br/>Bootstrap 5 + Leaflet"]
     OSM["OpenStreetMap<br/>tile servers"]
@@ -24,14 +28,19 @@ flowchart LR
     NGINX -- "proxy_pass :8000" --> WEB
     WEB -- "SQL / PostGIS" --> DB
     PGA -- "SQL" --> DB
+    REL -- "SQL" --> DB
     DB --- VOL1
     PGA --- VOL2
+    REL -- "writes" --> VOL3
+    NGINX -- "reads /static/" --> VOL3
     BROWSER -- "map tiles" --> OSM
     BROWSER -. "localhost:5050" .-> PGA
 ```
 
-Only Nginx (port 8080) and pgAdmin (bound to `127.0.0.1:5050`) are published to the host. The database is reachable
-only from inside `tether_net`.
+Only Nginx (port 8080) and pgAdmin (bound to `127.0.0.1:5050`) are published to the host. The database sits on the
+`backend` network, which is declared `internal`: it has no route to the host or the internet, and nothing outside can reach
+it. Only `web`, `release` and `pgadmin` are attached to it. `web` is also on `frontend` so it can reach OpenStreetMap
+(Overpass) for real-map scenarios; `nginx` is on `frontend` only and never touches the database.
 
 ## MVC mapping
 
@@ -84,6 +93,10 @@ erDiagram
     SCENARIO ||--o{ SCENARIO_FEATURE : contains
     SCENARIO ||--o{ RUN : has
     RUN ||--o{ RUN_STEP : records
+    SCENARIO ||--o{ ROVER_STATION : parks
+    SCENARIO ||--o{ INCIDENT : receives
+    ROVER_STATION ||--o{ INCIDENT : dispatched_to
+    USER ||--o{ INCIDENT : reported
 
     SCENARIO {
         bigint id PK
@@ -99,10 +112,6 @@ erDiagram
         point base "GiST + geography GiST"
         point target
         polygon extent "grid footprint, GiST"
-        smallint base_x
-        smallint base_y
-        smallint target_x
-        smallint target_y
         bigint owner_id FK
         timestamptz created_at
     }
@@ -141,15 +150,51 @@ erDiagram
         float battery
         char action "N|S|E|W"
     }
+    ROVER_STATION {
+        bigint id PK
+        bigint scenario_id FK
+        varchar code "e.g. 21AB, unique per scenario"
+        varchar specialty "general|water|fire|hazmat|rescue"
+        smallint cell_x
+        smallint cell_y
+        point position "GiST"
+    }
+    INCIDENT {
+        bigint id PK
+        bigint scenario_id FK
+        bigint station_id FK "the rover that was sent"
+        varchar incident_type "flood|wildfire|industrial|earthquake"
+        varchar required_specialty
+        int seed "reproduces a random incident"
+        smallint cell_x
+        smallint cell_y
+        point location "GiST"
+        linestring route "A* route, GiST"
+        float distance_m
+        float route_length_m
+        float battery_cost
+        float eta_s
+        bool used_fallback
+        text reason
+        bigint created_by_id FK
+        timestamptz created_at
+    }
 ```
 
-Table names in PostgreSQL: `SCENARIO` is stored as `base_location` and `SCENARIO_FEATURE` as `rover_hazards` (set with `db_table` in `models.py`,
-renamed in migration `0003_rename_tables`); `RUN` as `rover_route`; `RUN_STEP` keeps Django's default name `missions_runstep`.
+Table names in PostgreSQL all follow one style, set with `db_table` in `models.py`: `SCENARIO` is `rover_scenario`, `SCENARIO_FEATURE` is
+`rover_hazards`, `RUN` is `rover_route`, `RUN_STEP` is `rover_route_step`, `ROVER_STATION` is `rover_station` and `INCIDENT` is `rover_incident`
+(renames are in migrations `0003` and `0008`). The raw-SQL queries read these names from the models, so a rename cannot break them.
 
-Constraints worth noting: `scenario.grid_size` is limited to 5-40 and `cell_size_m > 0` (check constraints);
-`(scenario, cell_x, cell_y)` is unique for features and `(run, step_index)` is unique for steps; deleting a scenario
+Constraints worth noting (migration `0010`): the database itself rejects out-of-range scenario settings (grid size 5-40, cell size 5-200 m,
+battery 20-1000, radio radius 1-60 cells, max steps 10-2000), negative battery on a run or step, a run whose `success` flag disagrees with its
+`outcome`, a "successful" run that did not find the target and return, non-positive hazard costs, negative incident measurements, and an incident
+whose required rover specialty does not match its type. `(scenario, cell_x, cell_y)` is unique for features and `(run, step_index)` is unique for steps; deleting a scenario
 cascades to its features, runs and steps; deleting a user sets owners to `NULL` rather than deleting data.
 Indexes are listed in [SPATIAL_QUERIES.md](SPATIAL_QUERIES.md#indexes).
+
+Normalisation: the base and target are stored once, as points, and their grid cells are computed from them (`Scenario.base_cell`, `target_cell`) instead of
+being kept in duplicate columns that could disagree. Two columns are deliberately denormalised for fast filtering and are protected by check constraints:
+`run.success` (always equals `outcome = 'success'`) and `incident.required_specialty` (always the specialty for `incident_type`).
 
 ## Georeferencing
 
@@ -171,8 +216,14 @@ arguments always give the same map; episodes are seeded separately so the A* run
 | Concern | Mechanism |
 |---|---|
 | Configuration | environment variables (`.env`, template in `.env.example`) |
-| Start-up order | `db` health check -> `web` (migrate, collectstatic, bootstrap) -> `nginx` waits for `web` health |
-| Persistence | named volumes `pgdata`, `pgadmin_data` |
-| Isolation | user-defined bridge network `tether_net`, subnet `172.28.0.0/24`, fixed addresses |
-| Least exposure | DB port unpublished; pgAdmin on localhost only; container runs as non-root |
-| Static files | collected at start-up and served by WhiteNoise |
+| Application server | Gunicorn (`WEB_CONCURRENCY` workers, default 3) behind nginx; Django's `runserver` is not used |
+| Release step | a one-off `release` service runs `migrate`, `collectstatic` and `bootstrap_demo`, then exits; `web` starts only after it succeeds (`service_completed_successfully`) |
+| Start-up order | `db` healthy -> `release` done -> `web` healthy (`/health/ready/`: PostgreSQL and PostGIS answer) -> `nginx` healthy |
+| Health checks | `db`: `pg_isready`; `web`: `/health/ready/`; `nginx`: `/nginx-health`. Probes are exempt from the HTTPS redirect and accepted on `127.0.0.1` whatever the public host name |
+| Persistence | named volumes `pgdata`, `pgadmin_data`, `static_files` (`docker compose down` keeps them; only `down -v` deletes data) |
+| Networking | `frontend` (nginx, web, pgadmin) and `backend` (db, release, web, pgadmin), the latter `internal: true`; services find each other by name, no fixed IP addresses |
+| Least exposure | DB port unpublished and on an internal network; pgAdmin on localhost only; `web` runs as a non-root user with `no-new-privileges` and all Linux capabilities dropped |
+| Static files | `release` collects them into the `static_files` volume; nginx serves `/static/` from it read-only (WhiteNoise stays as a fallback) |
+| Image | multi-stage build (dependencies in a build stage, only the virtualenv copied across), `COPY --chown` instead of a recursive `chown`, `.dockerignore` keeps `.git` and `.env` out of the image |
+| Logs | JSON logs capped at 10 MB x 3 files per container; Gunicorn writes access and error logs to stdout |
+| Deployment audit | `python manage.py check --deploy` passes apart from the two optional HSTS settings (`include_subdomains`, `preload`), left off on purpose because they affect every subdomain of the host |
