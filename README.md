@@ -105,12 +105,13 @@ python manage.py runserver
 
 (The PostGIS extension is enabled by the `postgis/postgis` image in Docker. When running without Docker, Django's PostGIS backend runs `CREATE EXTENSION IF NOT EXISTS postgis` during `migrate`, so the database user needs permission to create it, or run it once as a superuser.)
 
-### Deploying beyond localhost
+### Deployment (Azure)
 
-The brief asks for a local containerised deployment, which is what this is. The same `docker-compose.yml` runs on any Docker host
-(for example a cloud VM), but I have only tested it locally. On a server you would also: set `DJANGO_ALLOWED_HOSTS` and
-`DJANGO_CSRF_TRUSTED_ORIGINS` to the public address, use strong passwords, put TLS in front of Nginx and set `DJANGO_HTTPS=1`,
-and keep Gunicorn behind a TLS-terminating proxy. The application server is already Gunicorn (set `WEB_CONCURRENCY` in `.env` to change the worker count), and the `release` service runs the migrations before the app starts.
+The application is deployed on an Azure VM (Ubuntu 24.04, Sweden Central) with Docker Compose and automatic HTTPS through Caddy:
+
+**https://tether-killian.swedencentral.cloudapp.azure.com**
+
+Production uses `docker-compose.yml` plus the overlay `docker-compose.prod.yml` (Caddy added, pgAdmin off, `deploy/Caddyfile`). Step-by-step instructions are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Using the application
 
